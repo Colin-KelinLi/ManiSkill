@@ -7,6 +7,12 @@ PickCubeVisGoal-v1      PickCube-v1 on the Panda with wrist camera, a cube half-
                         every reconfiguration, and the random goal drawn as a green sphere that the sensor cameras
                         see (upstream shows it only to the human-render camera).
 PickCubeVisGoalThr3-v1  The same scene, with success counted within 3 cm of the goal instead of 2.5 cm.
+PlugChargerEasy-v1      PlugCharger-v1 inserted from above: the receptacle lies flat on the table with the socket
+                        facing up (position random over +-1.5 cm, yaw fixed), the charger starts in the gripper with
+                        the prongs pointing down, and the base camera looks at the socket from the side. The clearance
+                        and the success condition of PlugCharger-v1 are unchanged.
+PlugChargerTopDown-v1   PlugChargerEasy-v1 with the receptacle position over the PlugCharger-v1 range and its yaw
+                        random by +-pi/8, so that the wrist has to turn to line up the prongs.
 
 StackCube-v1 and PushCube-v1 are used unchanged. Every variant keeps the random-number calls of the task it is
 derived from, in the same order, so that a given seed produces the same episode as in the released datasets."""
@@ -15,9 +21,12 @@ from __future__ import annotations
 import numpy as np
 import sapien
 import torch
+from transforms3d.euler import euler2quat
+from transforms3d.quaternions import mat2quat, qmult
 
 from mani_skill.envs.tasks.tabletop.peg_insertion_side import PegInsertionSideEnv
 from mani_skill.envs.tasks.tabletop.pick_cube import PickCubeEnv
+from mani_skill.envs.tasks.tabletop.plug_charger import PlugChargerEnv
 from mani_skill.sensors.camera import CameraConfig
 from mani_skill.utils import sapien_utils
 from mani_skill.utils.registration import register_env
@@ -26,6 +35,8 @@ from mani_skill.utils.structs.pose import Pose
 PEG_ENV_ID = "PegInsertionSideFT-v1"
 PICKCUBE_ENV_ID = "PickCubeVisGoal-v1"
 PICKCUBE_THR3_ENV_ID = "PickCubeVisGoalThr3-v1"
+PLUG_EASY_ENV_ID = "PlugChargerEasy-v1"
+PLUG_TOPDOWN_ENV_ID = "PlugChargerTopDown-v1"
 
 
 @register_env(PEG_ENV_ID, max_episode_steps=100)
@@ -134,3 +145,56 @@ class PickCubeVisGoalThr3Env(PickCubeVisGoalEnv):
         info["is_obj_placed"] = placed
         info["success"] = placed & info["is_robot_static"]
         return info
+
+
+def _charger_in_tcp(base_half_x: float) -> sapien.Pose:
+    """Charger pose in the TCP frame: prongs (charger +x) along the TCP approach axis (+z, pointing down at rest),
+    gripper closing across the charger base (charger y = TCP y), TCP at the base centre (charger frame (-hx, 0, 0))."""
+    rotation = np.array([[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]])  # columns: charger x, y, z in TCP coords
+    return sapien.Pose(p=(rotation @ np.array([base_half_x, 0.0, 0.0])).tolist(), q=mat2quat(rotation))
+
+
+@register_env(PLUG_EASY_ENV_ID, max_episode_steps=200)
+class PlugChargerEasyEnv(PlugChargerEnv):
+    # The receptacle's socket face is its local x = 0 plane, with the body along -x, and goal = receptacle * Rz(pi)
+    # (upstream). Rotating it by Ry(-pi/2) points its x up, so the goal x (the prong axis) points down.
+    RECEPTACLE_Q = euler2quat(0, -np.pi / 2, 0)
+    # Receptacle position, uniform in [XY_LO, XY_HI] (m, world), and yaw, uniform in +-YAW_HALF (rad) about world z.
+    XY_LO, XY_HI = (0.035, -0.015), (0.065, 0.015)
+    YAW_HALF = 0.0
+    CAM_EYE, CAM_TARGET = [0.20, 0.0, 0.17], [0.04, 0.0, 0.06]
+
+    @property
+    def _default_sensor_configs(self):
+        pose = sapien_utils.look_at(eye=self.CAM_EYE, target=self.CAM_TARGET)
+        return [CameraConfig("base_camera", pose=pose, width=128, height=128, fov=np.pi / 2)]
+
+    def _initialize_episode(self, env_idx: torch.Tensor, options: dict):
+        super()._initialize_episode(env_idx, options)
+        with torch.device(self.device):
+            b = len(env_idx)
+            # Receptacle flat on the table with the socket facing up.
+            lo, hi = torch.tensor(self.XY_LO), torch.tensor(self.XY_HI)
+            xy = lo + torch.rand((b, 2)) * (hi - lo)
+            pos = torch.zeros((b, 3))
+            pos[:, :2] = xy
+            pos[:, 2] = 2 * self._receptacle_size[0]  # socket face on top, body down to the table
+            yaw = (torch.rand(b) * 2 - 1) * self.YAW_HALF
+            q = torch.tensor(np.stack([qmult(euler2quat(0, 0, float(a)), self.RECEPTACLE_Q) for a in yaw]), dtype=torch.float32)
+            self.receptacle.set_pose(Pose.create_from_pq(pos, q))
+            self.goal_pose = self.receptacle.pose * sapien.Pose(q=euler2quat(0, 0, np.pi))
+            # Charger in the closed gripper, prongs down.
+            qpos = self.agent.robot.get_qpos().clone()
+            qpos[:, -2:] = self._base_size[1] - 1e-4
+            self.agent.robot.set_qpos(qpos)
+            self.agent.robot.set_qvel(torch.zeros_like(qpos))
+            self.charger.set_pose(self.agent.tcp.pose * Pose.create(_charger_in_tcp(self._base_size[0])))
+            self.charger.set_linear_velocity(torch.zeros((b, 3)))
+            self.charger.set_angular_velocity(torch.zeros((b, 3)))
+
+
+@register_env(PLUG_TOPDOWN_ENV_ID, max_episode_steps=200)
+class PlugChargerTopDownEnv(PlugChargerEasyEnv):
+    XY_LO, XY_HI = (0.01, -0.1), (0.1, 0.1)
+    YAW_HALF = np.pi / 8
+    CAM_EYE, CAM_TARGET = [0.20, 0.0, 0.22], [0.05, 0.0, 0.0]
