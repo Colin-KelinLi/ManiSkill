@@ -1,4 +1,4 @@
-"""Task variants used by the F/T Haptic-ACT experiments (https://github.com/KelinLi-ReCAST/Haptic-ACT).
+"""Task variants used by the F/T Haptic-ACT experiments (https://github.com/Colin-KelinLi/Haptic-ACT).
 
 PegInsertionSideFT-v1   PegInsertionSide-v1 with 4 mm clearance instead of 3 mm, the box yaw fixed at pi/2 (only its
                         position is random), the wrist camera tilted by -40 deg and the base camera moved to the
